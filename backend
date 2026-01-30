@@ -1,0 +1,1840 @@
+
+## Backend Standards
+
+### File Naming
+- **Controllers**: camelCase with 'Controller' suffix (e.g., `bettingController.js`)
+- **Models**: PascalCase (e.g., `Bet.js`, `User.js`)
+- **Routes**: camelCase (e.g., `betting.routes.js`)
+- **Middleware**: camelCase with 'Middleware' suffix (e.g., `authMiddleware.js`)
+
+### Route Structure
+
+```javascript
+// routes/betting.routes.js
+const express = require('express');
+const router = express.Router();
+const bettingController = require('../controllers/bettingController');
+const { authenticate } = require('../middleware/authMiddleware');
+const { validateBet } = require('../validators/betValidator');
+
+// All routes require authentication
+router.use(authenticate);
+
+// POST /api/bets - Place a new bet
+router.post('/', validateBet, bettingController.placeBet);
+
+// GET /api/bets/user/:userId - Get user's bets
+router.get('/user/:userId', bettingController.getUserBets);
+
+// GET /api/bets/:betId - Get specific bet
+router.get('/:betId', bettingController.getBetById);
+
+// PUT /api/bets/:betId - Update bet (only before time slot closes)
+router.put('/:betId', validateBet, bettingController.updateBet);
+
+// DELETE /api/bets/:betId - Cancel bet (only before time slot closes)
+router.delete('/:betId', bettingController.cancelBet);
+
+module.exports = router;
+```
+
+### Controller Pattern
+
+```javascript
+// controllers/bettingController.js
+const bettingService = require('../services/bettingService');
+const { ApiError } = require('../utils/errors');
+const { HTTP_STATUS } = require('../constants/http');
+
+/**
+ * Place a new bet
+ * @route POST /api/bets
+ * @access Private
+ */
+const placeBet = async (req, res, next) => {
+  try {
+    const { userId } = req.user;
+    const betData = { ...req.body, userId };
+
+    const bet = await bettingService.createBet(betData);
+
+    res.status(HTTP_STATUS.CREATED).json({
+      success: true,
+      data: bet,
+      message: 'Bet placed successfully',
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * Get user's betting history
+ * @route GET /api/bets/user/:userId
+ * @access Private
+ */
+const getUserBets = async (req, res, next) => {
+  try {
+    const { userId } = req.params;
+    const { page = 1, limit = 10, status, timeSlot } = req.query;
+
+    // Ensure user can only access their own bets (unless admin)
+    if (req.user.userId !== userId && req.user.role !== 'admin') {
+      throw new ApiError('Unauthorized access', HTTP_STATUS.FORBIDDEN);
+    }
+
+    const filters = { status, timeSlot };
+    const bets = await bettingService.getUserBets(userId, { page, limit, filters });
+
+    res.status(HTTP_STATUS.OK).json({
+      success: true,
+      data: bets.data,
+      pagination: bets.pagination,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+module.exports = {
+  placeBet,
+  getUserBets,
+  // ... other exports
+};
+```
+
+### Service Layer Pattern
+
+```javascript
+// services/bettingService.js
+const Bet = require('../models/Bet');
+const TimeSlot = require('../models/TimeSlot');
+const { ApiError } = require('../utils/errors');
+const { HTTP_STATUS } = require('../constants/http');
+const { isTimeSlotOpen } = require('../utils/timeSlot');
+
+class BettingService {
+  /**
+   * Create a new bet
+   * @param {Object} betData - Bet information
+   * @returns {Promise<Object>} Created bet
+   */
+  async createBet(betData) {
+    const { userId, timeSlot, betType, digits, amount, count } = betData;
+
+    // Validate time slot is still open
+    const isOpen = await isTimeSlotOpen(timeSlot);
+    if (!isOpen) {
+      throw new ApiError('Time slot is closed for betting', HTTP_STATUS.BAD_REQUEST);
+    }
+
+    // Validate user has sufficient balance
+    const userBalance = await this.getUserBalance(userId);
+    const totalAmount = amount * count;
+    
+    if (userBalance < totalAmount) {
+      throw new ApiError('Insufficient balance', HTTP_STATUS.BAD_REQUEST);
+    }
+
+    // Create bet
+    const bet = await Bet.create({
+      userId,
+      timeSlot,
+      betType,
+      digits,
+      amount,
+      count,
+      totalAmount,
+      status: 'pending',
+    });
+
+    // Deduct from user balance
+    await this.deductBalance(userId, totalAmount);
+
+    return bet;
+  }
+
+  /**
+   * Get user's bets with pagination
+   * @param {string} userId - User ID
+   * @param {Object} options - Query options
+   * @returns {Promise<Object>} Paginated bets
+   */
+  async getUserBets(userId, options = {}) {
+    const { page = 1, limit = 10, filters = {} } = options;
+    const skip = (page - 1) * limit;
+
+    const query = { userId };
+    
+    if (filters.status) {
+      query.status = filters.status;
+    }
+    
+    if (filters.timeSlot) {
+      query.timeSlot = filters.timeSlot;
+    }
+
+    const [bets, total] = await Promise.all([
+      Bet.find(query)
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+      Bet.countDocuments(query),
+    ]);
+
+    return {
+      data: bets,
+      pagination: {
+        page: Number(page),
+        limit: Number(limit),
+        total,
+        pages: Math.ceil(total / limit),
+      },
+    };
+  }
+
+  /**
+   * Process results and update bet statuses
+   * @param {string} timeSlot - Time slot identifier
+   * @param {string} winningNumber - Winning 3-digit number
+   */
+  async processResults(timeSlot, winningNumber) {
+    const pendingBets = await Bet.find({ timeSlot, status: 'pending' });
+
+    const updatePromises = pendingBets.map(async (bet) => {
+      const isWin = this.checkWin(bet, winningNumber);
+      const winAmount = isWin ? this.calculateWinAmount(bet) : 0;
+
+      bet.status = isWin ? 'win' : 'loss';
+      bet.winningNumber = winningNumber;
+      bet.winAmount = winAmount;
+
+      await bet.save();
+
+      if (isWin) {
+        await this.addBalance(bet.userId, winAmount);
+      }
+    });
+
+    await Promise.all(updatePromises);
+  }
+
+  // Helper methods
+  checkWin(bet, winningNumber) {
+    const { betType, digits } = bet;
+    
+    switch (betType) {
+      case '3-digit':
+        return digits === winningNumber;
+      case '2-digit':
+        return digits === winningNumber.slice(-2);
+      case '1-digit-a':
+        return digits === winningNumber[2];
+      case '1-digit-b':
+        return digits === winningNumber[1];
+      case '1-digit-c':
+        return digits === winningNumber[0];
+      default:
+        return false;
+    }
+  }
+
+  calculateWinAmount(bet) {
+    const { betType, totalAmount } = bet;
+    const multipliers = {
+      '3-digit': 500,
+      '2-digit': 50,
+      '1-digit-a': 8,
+      '1-digit-b': 8,
+      '1-digit-c': 8,
+    };
+    
+    return totalAmount * (multipliers[betType] || 0);
+  }
+
+  async getUserBalance(userId) {
+    // Implementation
+  }
+
+  async deductBalance(userId, amount) {
+    // Implementation
+  }
+
+  async addBalance(userId, amount) {
+    // Implementation
+  }
+}
+
+module.exports = new BettingService();
+```
+
+### Error Handling
+
+```javascript
+// utils/errors.js
+class ApiError extends Error {
+  constructor(message, statusCode = 500, details = null) {
+    super(message);
+    this.statusCode = statusCode;
+    this.details = details;
+    this.isOperational = true;
+    Error.captureStackTrace(this, this.constructor);
+  }
+}
+
+class ValidationError extends ApiError {
+  constructor(message, details = null) {
+    super(message, 400, details);
+  }
+}
+
+class AuthenticationError extends ApiError {
+  constructor(message = 'Authentication required') {
+    super(message, 401);
+  }
+}
+
+class AuthorizationError extends ApiError {
+  constructor(message = 'Insufficient permissions') {
+    super(message, 403);
+  }
+}
+
+class NotFoundError extends ApiError {
+  constructor(resource = 'Resource') {
+    super(`${resource} not found`, 404);
+  }
+}
+
+module.exports = {
+  ApiError,
+  ValidationError,
+  AuthenticationError,
+  AuthorizationError,
+  NotFoundError,
+};
+
+// middleware/errorHandler.js
+const { ApiError } = require('../utils/errors');
+
+const errorHandler = (err, req, res, next) => {
+  // Log error
+  console.error('Error:', {
+    message: err.message,
+    stack: err.stack,
+    url: req.url,
+    method: req.method,
+  });
+
+  // Default to 500 server error
+  let statusCode = 500;
+  let message = 'Internal server error';
+  let details = null;
+
+  if (err instanceof ApiError) {
+    statusCode = err.statusCode;
+    message = err.message;
+    details = err.details;
+  } else if (err.name === 'ValidationError') {
+    // Mongoose validation error
+    statusCode = 400;
+    message = 'Validation failed';
+    details = Object.values(err.errors).map((e) => e.message);
+  } else if (err.name === 'CastError') {
+    // Mongoose cast error
+    statusCode = 400;
+    message = 'Invalid ID format';
+  }
+
+  res.status(statusCode).json({
+    success: false,
+    message,
+    ...(details && { details }),
+    ...(process.env.NODE_ENV === 'development' && { stack: err.stack }),
+  });
+};
+
+module.exports = errorHandler;
+```
+
+### Input Validation
+
+```javascript
+// validators/betValidator.js
+const Joi = require('joi');
+const { ValidationError } = require('../utils/errors');
+const { TIME_SLOTS, BET_TYPES } = require('../constants/betting');
+
+const betSchema = Joi.object({
+  timeSlot: Joi.string()
+    .valid(...Object.values(TIME_SLOTS))
+    .required()
+    .messages({
+      'any.only': 'Invalid time slot',
+      'any.required': 'Time slot is required',
+    }),
+
+  betType: Joi.string()
+    .valid(...Object.values(BET_TYPES))
+    .required()
+    .messages({
+      'any.only': 'Invalid bet type',
+      'any.required': 'Bet type is required',
+    }),
+
+  digits: Joi.string()
+    .pattern(/^[0-9]+$/)
+    .custom((value, helpers) => {
+      const { betType } = helpers.state.ancestors[0];
+      
+      if (betType === '3-digit' && value.length !== 3) {
+        return helpers.error('digits.length3');
+      }
+      if (betType === '2-digit' && value.length !== 2) {
+        return helpers.error('digits.length2');
+      }
+      if (betType.startsWith('1-digit') && value.length !== 1) {
+        return helpers.error('digits.length1');
+      }
+      
+      return value;
+    })
+    .required()
+    .messages({
+      'string.pattern.base': 'Digits must be numeric',
+      'digits.length3': '3-digit bet requires exactly 3 digits',
+      'digits.length2': '2-digit bet requires exactly 2 digits',
+      'digits.length1': 'Single digit bet requires exactly 1 digit',
+    }),
+
+  amount: Joi.number()
+    .min(10)
+    .max(10000)
+    .required()
+    .messages({
+      'number.min': 'Minimum bet amount is ₹10',
+      'number.max': 'Maximum bet amount is ₹10,000',
+      'any.required': 'Bet amount is required',
+    }),
+
+  count: Joi.number()
+    .integer()
+    .min(1)
+    .max(100)
+    .required()
+    .messages({
+      'number.min': 'Count must be at least 1',
+      'number.max': 'Maximum count is 100',
+      'any.required': 'Count is required',
+    }),
+});
+
+const validateBet = (req, res, next) => {
+  const { error, value } = betSchema.validate(req.body, {
+    abortEarly: false,
+    stripUnknown: true,
+  });
+
+  if (error) {
+    const details = error.details.map((detail) => detail.message);
+    throw new ValidationError('Validation failed', details);
+  }
+
+  req.body = value;
+  next();
+};
+
+module.exports = { validateBet };
+```
+
+---
+
+## Database Standards
+
+### MongoDB Schema Design
+
+```javascript
+// models/Bet.js
+const mongoose = require('mongoose');
+
+const betSchema = new mongoose.Schema(
+  {
+    userId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      required: true,
+      index: true,
+    },
+    
+    timeSlot: {
+      type: String,
+      enum: ['10:00 AM', '01:00 PM', '03:00 PM', '06:00 PM', '08:00 PM'],
+      required: true,
+      index: true,
+    },
+    
+    date: {
+      type: Date,
+      required: true,
+      index: true,
+    },
+    
+    betType: {
+      type: String,
+      enum: ['3-digit', '2-digit', '1-digit-a', '1-digit-b', '1-digit-c'],
+      required: true,
+    },
+    
+    digits: {
+      type: String,
+      required: true,
+      validate: {
+        validator: function(v) {
+          return /^[0-9]{1,3}$/.test(v);
+        },
+        message: 'Digits must be 1-3 numeric characters',
+      },
+    },
+    
+    amount: {
+      type: Number,
+      required: true,
+      min: [10, 'Minimum bet is ₹10'],
+      max: [10000, 'Maximum bet is ₹10,000'],
+    },
+    
+    count: {
+      type: Number,
+      required: true,
+      min: [1, 'Count must be at least 1'],
+      max: [100, 'Maximum count is 100'],
+      default: 1,
+    },
+    
+    totalAmount: {
+      type: Number,
+      required: true,
+    },
+    
+    status: {
+      type: String,
+      enum: ['pending', 'win', 'loss', 'cancelled'],
+      default: 'pending',
+      index: true,
+    },
+    
+    winningNumber: {
+      type: String,
+      default: null,
+    },
+    
+    winAmount: {
+      type: Number,
+      default: 0,
+    },
+  },
+  {
+    timestamps: true,
+    toJSON: { virtuals: true },
+    toObject: { virtuals: true },
+  }
+);
+
+// Compound indexes for common queries
+betSchema.index({ userId: 1, date: -1 });
+betSchema.index({ timeSlot: 1, date: 1, status: 1 });
+
+// Virtual for formatted date
+betSchema.virtual('formattedDate').get(function() {
+  return this.date.toLocaleDateString('en-IN');
+});
+
+// Pre-save middleware
+betSchema.pre('save', function(next) {
+  if (this.isModified('amount') || this.isModified('count')) {
+    this.totalAmount = this.amount * this.count;
+  }
+  next();
+});
+
+// Instance methods
+betSchema.methods.checkWin = function(winningNumber) {
+  // Implementation
+};
+
+betSchema.methods.calculateWinnings = function() {
+  // Implementation
+};
+
+// Static methods
+betSchema.statics.findPendingBets = function(timeSlot, date) {
+  return this.find({ timeSlot, date, status: 'pending' });
+};
+
+module.exports = mongoose.model('Bet', betSchema);
+```
+
+### PostgreSQL Schema (Alternative)
+
+```sql
+-- migrations/001_create_users_table.sql
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  user_id VARCHAR(50) UNIQUE NOT NULL,
+  password_hash VARCHAR(255) NOT NULL,
+  email VARCHAR(255) UNIQUE,
+  phone VARCHAR(20),
+  balance DECIMAL(10, 2) DEFAULT 0.00,
+  role VARCHAR(20) DEFAULT 'user',
+  is_active BOOLEAN DEFAULT true,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX idx_users_user_id ON users(user_id);
+CREATE INDEX idx_users_email ON users(email);
+
+-- migrations/002_create_bets_table.sql
+CREATE TABLE bets (
+  id SERIAL PRIMARY KEY,
+  user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+  time_slot VARCHAR(10) NOT NULL,
+  bet_date DATE NOT NULL,
+  bet_type VARCHAR(20) NOT NULL,
+  digits VARCHAR(3) NOT NULL,
+  amount DECIMAL(10, 2) NOT NULL CHECK (amount >= 10 AND amount <= 10000),
+  count INTEGER NOT NULL DEFAULT 1 CHECK (count >= 1 AND count <= 100),
+  total_amount DECIMAL(10, 2) NOT NULL,
+  status VARCHAR(20) DEFAULT 'pending',
+  winning_number VARCHAR(3),
+  win_amount DECIMAL(10, 2) DEFAULT 0.00,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX idx_bets_user_id ON bets(user_id);
+CREATE INDEX idx_bets_time_slot_date ON bets(time_slot, bet_date);
+CREATE INDEX idx_bets_status ON bets(status);
+CREATE INDEX idx_bets_user_date ON bets(user_id, bet_date DESC);
+
+-- migrations/003_create_results_table.sql
+CREATE TABLE results (
+  id SERIAL PRIMARY KEY,
+  time_slot VARCHAR(10) NOT NULL,
+  result_date DATE NOT NULL,
+  winning_number VARCHAR(3) NOT NULL,
+  announced_at TIMESTAMP,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(time_slot, result_date)
+);
+
+CREATE INDEX idx_results_date_slot ON results(result_date, time_slot);
+```
+
+### Database Queries Best Practices
+
+```javascript
+// ✅ Good - Use indexes, limit fields, paginate
+const bets = await Bet.find({ userId })
+  .select('timeSlot digits amount status winAmount createdAt')
+  .sort({ createdAt: -1 })
+  .limit(20)
+  .lean(); // Returns plain JavaScript objects (faster)
+
+// ✅ Good - Use aggregation for complex queries
+const stats = await Bet.aggregate([
+  { $match: { userId: mongoose.Types.ObjectId(userId) } },
+  {
+    $group: {
+      _id: '$status',
+      count: { $sum: 1 },
+      totalAmount: { $sum: '$totalAmount' },
+      totalWin: { $sum: '$winAmount' },
+    },
+  },
+]);
+
+// ✅ Good - Use transactions for related operations
+const session = await mongoose.startSession();
+session.startTransaction();
+
+try {
+  await Bet.create([betData], { session });
+  await User.findByIdAndUpdate(
+    userId,
+    { $inc: { balance: -totalAmount } },
+    { session }
+  );
+  
+  await session.commitTransaction();
+} catch (error) {
+  await session.abortTransaction();
+  throw error;
+} finally {
+  session.endSession();
+}
+
+// ❌ Avoid - N+1 queries
+const bets = await Bet.find({ userId });
+for (const bet of bets) {
+  const user = await User.findById(bet.userId); // N+1 problem!
+}
+
+// ✅ Good - Use populate or join
+const bets = await Bet.find({ userId }).populate('userId', 'email phone');
+```
+
+---
+
+## Security Standards
+
+### Authentication & Authorization
+
+```javascript
+// middleware/authMiddleware.js
+const jwt = require('jsonwebtoken');
+const { AuthenticationError, AuthorizationError } = require('../utils/errors');
+const User = require('../models/User');
+
+/**
+ * Verify JWT token and attach user to request
+ */
+const authenticate = async (req, res, next) => {
+  try {
+    const token = req.headers.authorization?.replace('Bearer ', '');
+
+    if (!token) {
+      throw new AuthenticationError('No token provided');
+    }
+
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    const user = await User.findById(decoded.userId).select('-password');
+
+    if (!user || !user.isActive) {
+      throw new AuthenticationError('Invalid token');
+    }
+
+    req.user = user;
+    next();
+  } catch (error) {
+    if (error.name === 'JsonWebTokenError') {
+      next(new AuthenticationError('Invalid token'));
+    } else if (error.name === 'TokenExpiredError') {
+      next(new AuthenticationError('Token expired'));
+    } else {
+      next(error);
+    }
+  }
+};
+
+/**
+ * Check if user has required role
+ */
+const authorize = (...roles) => {
+  return (req, res, next) => {
+    if (!req.user) {
+      throw new AuthenticationError();
+    }
+
+    if (!roles.includes(req.user.role)) {
+      throw new AuthorizationError('Insufficient permissions');
+    }
+
+    next();
+  };
+};
+
+module.exports = { authenticate, authorize };
+```
+
+### Password Hashing
+
+```javascript
+// utils/password.js
+const bcrypt = require('bcryptjs');
+
+const SALT_ROUNDS = 12;
+
+/**
+ * Hash a password
+ */
+const hashPassword = async (password) => {
+  return bcrypt.hash(password, SALT_ROUNDS);
+};
+
+/**
+ * Compare password with hash
+ */
+const comparePassword = async (password, hash) => {
+  return bcrypt.compare(password, hash);
+};
+
+module.exports = { hashPassword, comparePassword };
+
+// Usage in User model
+const userSchema = new mongoose.Schema({
+  userId: { type: String, required: true, unique: true },
+  password: { type: String, required: true },
+});
+
+// Hash password before saving
+userSchema.pre('save', async function(next) {
+  if (!this.isModified('password')) {
+    return next();
+  }
+  
+  this.password = await hashPassword(this.password);
+  next();
+});
+
+// Method to verify password
+userSchema.methods.verifyPassword = async function(password) {
+  return comparePassword(password, this.password);
+};
+```
+
+### Input Sanitization
+
+```javascript
+// middleware/sanitize.js
+const mongoSanitize = require('express-mongo-sanitize');
+const xss = require('xss-clean');
+const helmet = require('helmet');
+
+// Apply to Express app
+app.use(helmet()); // Security headers
+app.use(mongoSanitize()); // Prevent NoSQL injection
+app.use(xss()); // Prevent XSS attacks
+
+// Custom sanitization
+const sanitizeInput = (input) => {
+  if (typeof input === 'string') {
+    return input.trim().replace(/[<>]/g, '');
+  }
+  return input;
+};
+```
+
+### Rate Limiting
+
+```javascript
+// middleware/rateLimiter.js
+const rateLimit = require('express-rate-limit');
+const RedisStore = require('rate-limit-redis');
+const redis = require('../config/redis');
+
+// General API limiter
+const apiLimiter = rateLimit({
+  store: new RedisStore({
+    client: redis,
+    prefix: 'rl:api:',
+  }),
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 100, // Limit each IP to 100 requests per windowMs
+  message: 'Too many requests, please try again later',
+});
+
+// Strict limiter for auth endpoints
+const authLimiter = rateLimit({
+  store: new RedisStore({
+    client: redis,
+    prefix: 'rl:auth:',
+  }),
+  windowMs: 15 * 60 * 1000,
+  max: 5, // 5 login attempts per 15 minutes
+  skipSuccessfulRequests: true,
+  message: 'Too many login attempts, please try again later',
+});
+
+// Betting limiter
+const bettingLimiter = rateLimit({
+  windowMs: 60 * 1000, // 1 minute
+  max: 10, // 10 bets per minute
+  message: 'Too many bets placed, please slow down',
+});
+
+module.exports = { apiLimiter, authLimiter, bettingLimiter };
+```
+
+### Environment Variables
+
+```bash
+# .env.example
+# Server
+NODE_ENV=development
+PORT=5000
+API_URL=http://localhost:5000
+
+# Database
+MONGODB_URI=mongodb://localhost:27017/lottery_pwa
+# OR for PostgreSQL
+DATABASE_URL=postgresql://user:password@localhost:5432/lottery_pwa
+
+# JWT
+JWT_SECRET=your-super-secret-jwt-key-change-this
+JWT_EXPIRES_IN=7d
+
+# Redis (for sessions/caching)
+REDIS_URL=redis://localhost:6379
+
+# Frontend URL (for CORS)
+FRONTEND_URL=http://localhost:3000
+
+# Email (for notifications)
+SMTP_HOST=smtp.gmail.com
+SMTP_PORT=587
+SMTP_USER=your-email@gmail.com
+SMTP_PASS=your-app-password
+
+# Payment Gateway (if applicable)
+RAZORPAY_KEY_ID=your_key_id
+RAZORPAY_KEY_SECRET=your_key_secret
+
+# Logging
+LOG_LEVEL=debug
+```
+
+---
+
+## Testing Standards
+
+### Unit Tests
+
+```javascript
+// tests/unit/services/bettingService.test.js
+const bettingService = require('../../../src/services/bettingService');
+const Bet = require('../../../src/models/Bet');
+const { ApiError } = require('../../../src/utils/errors');
+
+// Mock the Bet model
+jest.mock('../../../src/models/Bet');
+
+describe('BettingService', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  describe('createBet', () => {
+    it('should create a bet successfully', async () => {
+      const betData = {
+        userId: 'user123',
+        timeSlot: '10:00 AM',
+        betType: '3-digit',
+        digits: '123',
+        amount: 100,
+        count: 1,
+      };
+
+      const mockBet = { ...betData, _id: 'bet123', status: 'pending' };
+      Bet.create.mockResolvedValue(mockBet);
+
+      const result = await bettingService.createBet(betData);
+
+      expect(Bet.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          ...betData,
+          totalAmount: 100,
+        })
+      );
+      expect(result).toEqual(mockBet);
+    });
+
+    it('should throw error when time slot is closed', async () => {
+      const betData = {
+        userId: 'user123',
+        timeSlot: '10:00 AM',
+        betType: '3-digit',
+        digits: '123',
+        amount: 100,
+        count: 1,
+      };
+
+      // Mock time slot as closed
+      jest.spyOn(bettingService, 'isTimeSlotOpen').mockResolvedValue(false);
+
+      await expect(bettingService.createBet(betData)).rejects.toThrow(ApiError);
+      await expect(bettingService.createBet(betData)).rejects.toThrow(
+        'Time slot is closed'
+      );
+    });
+
+    it('should calculate total amount correctly', async () => {
+      const betData = {
+        userId: 'user123',
+        timeSlot: '10:00 AM',
+        betType: '3-digit',
+        digits: '123',
+        amount: 50,
+        count: 5,
+      };
+
+      Bet.create.mockResolvedValue({});
+
+      await bettingService.createBet(betData);
+
+      expect(Bet.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          totalAmount: 250,
+        })
+      );
+    });
+  });
+
+  describe('checkWin', () => {
+    it('should return true for exact 3-digit match', () => {
+      const bet = { betType: '3-digit', digits: '123' };
+      const result = bettingService.checkWin(bet, '123');
+      expect(result).toBe(true);
+    });
+
+    it('should return false for 3-digit mismatch', () => {
+      const bet = { betType: '3-digit', digits: '123' };
+      const result = bettingService.checkWin(bet, '124');
+      expect(result).toBe(false);
+    });
+
+    it('should match last 2 digits for 2-digit bet', () => {
+      const bet = { betType: '2-digit', digits: '23' };
+      const result = bettingService.checkWin(bet, '123');
+      expect(result).toBe(true);
+    });
+
+    it('should match position A for 1-digit-a bet', () => {
+      const bet = { betType: '1-digit-a', digits: '3' };
+      const result = bettingService.checkWin(bet, '123');
+      expect(result).toBe(true);
+    });
+  });
+});
+```
+
+### Integration Tests
+
+```javascript
+// tests/integration/betting.test.js
+const request = require('supertest');
+const app = require('../../src/app');
+const mongoose = require('mongoose');
+const User = require('../../src/models/User');
+const Bet = require('../../src/models/Bet');
+
+describe('Betting API', () => {
+  let authToken;
+  let userId;
+
+  beforeAll(async () => {
+    // Connect to test database
+    await mongoose.connect(process.env.TEST_MONGODB_URI);
+
+    // Create test user
+    const user = await User.create({
+      userId: 'testuser',
+      password: 'Test123!',
+      balance: 1000,
+    });
+    userId = user._id;
+
+    // Get auth token
+    const response = await request(app)
+      .post('/api/auth/login')
+      .send({ userId: 'testuser', password: 'Test123!' });
+    
+    authToken = response.body.token;
+  });
+
+  afterAll(async () => {
+    await User.deleteMany({});
+    await Bet.deleteMany({});
+    await mongoose.connection.close();
+  });
+
+  describe('POST /api/bets', () => {
+    it('should place a bet successfully', async () => {
+      const betData = {
+        timeSlot: '10:00 AM',
+        betType: '3-digit',
+        digits: '123',
+        amount: 100,
+        count: 1,
+      };
+
+      const response = await request(app)
+        .post('/api/bets')
+        .set('Authorization', `Bearer ${authToken}`)
+        .send(betData)
+        .expect(201);
+
+      expect(response.body.success).toBe(true);
+      expect(response.body.data).toHaveProperty('_id');
+      expect(response.body.data.digits).toBe('123');
+      expect(response.body.data.totalAmount).toBe(100);
+    });
+
+    it('should return 400 for invalid bet data', async () => {
+      const invalidBet = {
+        timeSlot: '10:00 AM',
+        betType: '3-digit',
+        digits: '12', // Invalid: only 2 digits
+        amount: 100,
+        count: 1,
+      };
+
+      const response = await request(app)
+        .post('/api/bets')
+        .set('Authorization', `Bearer ${authToken}`)
+        .send(invalidBet)
+        .expect(400);
+
+      expect(response.body.success).toBe(false);
+    });
+
+    it('should return 401 without auth token', async () => {
+      const betData = {
+        timeSlot: '10:00 AM',
+        betType: '3-digit',
+        digits: '123',
+        amount: 100,
+        count: 1,
+      };
+
+      await request(app)
+        .post('/api/bets')
+        .send(betData)
+        .expect(401);
+    });
+  });
+});
+```
+
+### Test Coverage Requirements
+- **Unit tests**: Aim for 80%+ coverage
+- **Integration tests**: Cover all critical user flows
+- **E2E tests**: Cover main user journeys (login, bet, check results)
+
+### Running Tests
+
+```json
+// package.json
+{
+  "scripts": {
+    "test": "jest",
+    "test:unit": "jest --testPathPattern=tests/unit",
+    "test:integration": "jest --testPathPattern=tests/integration",
+    "test:coverage": "jest --coverage",
+    "test:watch": "jest --watch"
+  }
+}
+```
+
+---
+
+## Git & Version Control
+
+### Branch Naming
+- **Feature**: `feature/betting-form`
+- **Bug fix**: `fix/bet-validation-error`
+- **Hotfix**: `hotfix/security-patch`
+- **Release**: `release/v1.0.0`
+
+### Commit Messages
+
+Follow [Conventional Commits](https://www.conventionalcommits.org/):
+
+```
+<type>(<scope>): <subject>
+
+<body>
+
+<footer>
+```
+
+**Types:**
+- `feat`: New feature
+- `fix`: Bug fix
+- `docs`: Documentation changes
+- `style`: Code style changes (formatting, no logic change)
+- `refactor`: Code refactoring
+- `test`: Adding or updating tests
+- `chore`: Maintenance tasks
+
+**Examples:**
+```
+feat(betting): add 2-digit betting option
+
+Implemented 2-digit betting with proper validation
+and win calculation logic.
+
+Closes #123
+
+---
+
+fix(auth): prevent token expiration edge case
+
+Fixed issue where tokens would expire 1 minute early
+due to timezone mismatch.
+
+---
+
+docs(api): update betting endpoint documentation
+
+Added examples and error responses to /api/bets endpoint.
+```
+
+### Pull Request Template
+
+```markdown
+## Description
+Brief description of changes
+
+## Type of Change
+- [ ] Bug fix
+- [ ] New feature
+- [ ] Breaking change
+- [ ] Documentation update
+
+## Testing
+- [ ] Unit tests pass
+- [ ] Integration tests pass
+- [ ] Manual testing completed
+
+## Checklist
+- [ ] Code follows project standards
+- [ ] Self-review completed
+- [ ] Comments added for complex logic
+- [ ] Documentation updated
+- [ ] No console.logs or debugging code
+
+## Screenshots (if applicable)
+```
+
+### Git Workflow
+
+1. **Create feature branch from `develop`**
+   ```bash
+   git checkout develop
+   git pull origin develop
+   git checkout -b feature/betting-form
+   ```
+
+2. **Make commits**
+   ```bash
+   git add .
+   git commit -m "feat(betting): add betting form component"
+   ```
+
+3. **Keep branch updated**
+   ```bash
+   git checkout develop
+   git pull origin develop
+   git checkout feature/betting-form
+   git rebase develop
+   ```
+
+4. **Push and create PR**
+   ```bash
+   git push origin feature/betting-form
+   # Create PR on GitHub/GitLab
+   ```
+
+### .gitignore
+
+```
+# Dependencies
+node_modules/
+/.pnp
+.pnp.js
+
+# Testing
+/coverage
+
+# Production
+/build
+/dist
+/.next
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+
+# Temporary files
+*.tmp
+.cache/
+```
+
+---
+
+## Documentation Standards
+
+### Code Comments
+
+```javascript
+// ✅ Good - Explain WHY, not WHAT
+// Calculate winnings with bonus multiplier for consecutive wins
+const winAmount = baseAmount * (consecutiveWins > 3 ? 1.5 : 1.0);
+
+// ❌ Bad - States the obvious
+// Set the win amount
+const winAmount = baseAmount * multiplier;
+
+// ✅ Good - Document complex logic
+/**
+ * Process betting results for a specific time slot.
+ * 
+ * This function:
+ * 1. Fetches all pending bets for the time slot
+ * 2. Compares each bet against the winning number
+ * 3. Updates bet status and calculates winnings
+ * 4. Credits winning amounts to user balances
+ * 
+ * @param {string} timeSlot - Time slot identifier (e.g., "10:00 AM")
+ * @param {string} winningNumber - The 3-digit winning number
+ * @returns {Promise<Object>} Processing summary with win/loss counts
+ * @throws {ApiError} If time slot is invalid or already processed
+ */
+async function processResults(timeSlot, winningNumber) {
+  // Implementation
+}
+```
+
+### API Documentation
+
+```javascript
+/**
+ * @api {post} /api/bets Place a new bet
+ * @apiName PlaceBet
+ * @apiGroup Betting
+ * @apiVersion 1.0.0
+ * 
+ * @apiHeader {String} Authorization Bearer token
+ * 
+ * @apiParam {String="10:00 AM","01:00 PM","03:00 PM","06:00 PM","08:00 PM"} timeSlot Time slot for the bet
+ * @apiParam {String="3-digit","2-digit","1-digit-a","1-digit-b","1-digit-c"} betType Type of bet
+ * @apiParam {String} digits The predicted digits (1-3 characters, numeric)
+ * @apiParam {Number{10-10000}} amount Bet amount in rupees
+ * @apiParam {Number{1-100}} count Number of bets with same prediction
+ * 
+ * @apiSuccess {Boolean} success Success status
+ * @apiSuccess {Object} data Bet object
+ * @apiSuccess {String} data._id Bet ID
+ * @apiSuccess {String} data.timeSlot Time slot
+ * @apiSuccess {Number} data.totalAmount Total amount (amount × count)
+ * @apiSuccess {String="pending"} data.status Initial status
+ * 
+ * @apiSuccessExample {json} Success Response:
+ * HTTP/1.1 201 Created
+ * {
+ *   "success": true,
+ *   "data": {
+ *     "_id": "60d5ec49f1b2c72b8c8e4f1a",
+ *     "userId": "60d5ec49f1b2c72b8c8e4f1b",
+ *     "timeSlot": "10:00 AM",
+ *     "betType": "3-digit",
+ *     "digits": "123",
+ *     "amount": 100,
+ *     "count": 2,
+ *     "totalAmount": 200,
+ *     "status": "pending",
+ *     "createdAt": "2024-01-30T10:30:00Z"
+ *   },
+ *   "message": "Bet placed successfully"
+ * }
+ * 
+ * @apiError (400) ValidationError Invalid bet data
+ * @apiError (401) Unauthorized Missing or invalid token
+ * @apiError (400) InsufficientBalance User balance too low
+ * @apiError (400) TimeSlotClosed Betting closed for this time slot
+ * 
+ * @apiErrorExample {json} Error Response:
+ * HTTP/1.1 400 Bad Request
+ * {
+ *   "success": false,
+ *   "message": "Validation failed",
+ *   "details": [
+ *     "3-digit bet requires exactly 3 digits"
+ *   ]
+ * }
+ */
+```
+
+### README Structure
+
+```markdown
+# Kerala Lottery PWA
+
+Progressive Web Application for lottery betting based on Kerala Lottery results.
+
+## Features
+
+- 🔐 Secure user authentication
+- ⏰ Time-based betting (5 daily sessions)
+- 💰 Multiple betting options (3-digit, 2-digit, single digit)
+- 📊 Real-time results and analytics
+- 📱 Mobile-first, PWA-enabled
+
+## Tech Stack
+
+- **Frontend**: Next.js 14, React 18, Tailwind CSS
+- **Backend**: Node.js, Express
+- **Database**: MongoDB
+- **Authentication**: JWT
+- **Caching**: Redis
+
+## Getting Started
+
+### Prerequisites
+
+- Node.js 18+
+- MongoDB 6+
+- Redis (optional, for production)
+
+### Installation
+
+1. Clone the repository
+   ```bash
+   git clone https://github.com/your-org/lottery-pwa.git
+   cd lottery-pwa
+   ```
+
+2. Install dependencies
+   ```bash
+   # Frontend
+   cd frontend
+   npm install
+
+   # Backend
+   cd ../backend
+   npm install
+   ```
+
+3. Set up environment variables
+   ```bash
+   # Backend
+   cp .env.example .env
+   # Edit .env with your configuration
+   ```
+
+4. Run development servers
+   ```bash
+   # Backend (from backend/)
+   npm run dev
+
+   # Frontend (from frontend/)
+   npm run dev
+   ```
+
+5. Access the app at `http://localhost:3000`
+
+## Project Structure
+
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for detailed structure.
+
+## API Documentation
+
+Full API documentation available at `/api/docs` when running in development mode.
+
+## Contributing
+
+Please read [CONTRIBUTING.md](./CONTRIBUTING.md) for contribution guidelines.
+
+## License
+
+This project is licensed under the MIT License - see [LICENSE](./LICENSE).
+```
+
+---
+
+## Constants & Configuration
+
+### Constants File Structure
+
+```javascript
+// constants/betting.js
+export const TIME_SLOTS = {
+  MORNING: '10:00 AM',
+  AFTERNOON_1: '01:00 PM',
+  AFTERNOON_2: '03:00 PM',
+  EVENING: '06:00 PM',
+  NIGHT: '08:00 PM',
+};
+
+export const BET_TYPES = {
+  THREE_DIGIT: '3-digit',
+  TWO_DIGIT: '2-digit',
+  ONE_DIGIT_A: '1-digit-a',
+  ONE_DIGIT_B: '1-digit-b',
+  ONE_DIGIT_C: '1-digit-c',
+};
+
+export const BET_STATUS = {
+  PENDING: 'pending',
+  WIN: 'win',
+  LOSS: 'loss',
+  CANCELLED: 'cancelled',
+};
+
+export const MIN_BET_AMOUNT = 10;
+export const MAX_BET_AMOUNT = 10000;
+export const MAX_BET_COUNT = 100;
+
+export const WIN_MULTIPLIERS = {
+  [BET_TYPES.THREE_DIGIT]: 500,
+  [BET_TYPES.TWO_DIGIT]: 50,
+  [BET_TYPES.ONE_DIGIT_A]: 8,
+  [BET_TYPES.ONE_DIGIT_B]: 8,
+  [BET_TYPES.ONE_DIGIT_C]: 8,
+};
+
+// constants/http.js
+export const HTTP_STATUS = {
+  OK: 200,
+  CREATED: 201,
+  NO_CONTENT: 204,
+  BAD_REQUEST: 400,
+  UNAUTHORIZED: 401,
+  FORBIDDEN: 403,
+  NOT_FOUND: 404,
+  CONFLICT: 409,
+  INTERNAL_SERVER_ERROR: 500,
+};
+
+// constants/messages.js
+export const ERROR_MESSAGES = {
+  INVALID_CREDENTIALS: 'Invalid user ID or password',
+  INSUFFICIENT_BALANCE: 'Insufficient balance',
+  TIME_SLOT_CLOSED: 'Betting is closed for this time slot',
+  INVALID_BET_DATA: 'Invalid bet data provided',
+  BET_NOT_FOUND: 'Bet not found',
+  UNAUTHORIZED_ACCESS: 'You are not authorized to access this resource',
+};
+
+export const SUCCESS_MESSAGES = {
+  BET_PLACED: 'Bet placed successfully',
+  BET_CANCELLED: 'Bet cancelled successfully',
+  RESULTS_PROCESSED: 'Results processed successfully',
+  LOGIN_SUCCESS: 'Login successful',
+};
+```
+
+---
+
+## Performance Optimization
+
+### Frontend Optimizations
+
+```jsx
+// ✅ Good - Memoize expensive calculations
+const BettingStats = ({ bets }) => {
+  const stats = useMemo(() => {
+    return bets.reduce((acc, bet) => {
+      acc.totalBets += 1;
+      acc.totalAmount += bet.totalAmount;
+      if (bet.status === 'win') {
+        acc.wins += 1;
+        acc.winAmount += bet.winAmount;
+      }
+      return acc;
+    }, { totalBets: 0, totalAmount: 0, wins: 0, winAmount: 0 });
+  }, [bets]);
+
+  return <StatsDisplay {...stats} />;
+};
+
+// ✅ Good - Use React.memo for pure components
+const BettingCard = React.memo(({ bet, onCancel }) => {
+  return (
+    <div className="betting-card">
+      {/* Card content */}
+    </div>
+  );
+});
+
+// ✅ Good - Lazy load components
+const AdminDashboard = lazy(() => import('@/components/admin/Dashboard'));
+
+const App = () => (
+  <Suspense fallback={<LoadingSpinner />}>
+    <AdminDashboard />
+  </Suspense>
+);
+
+// ✅ Good - Debounce search inputs
+const SearchBets = () => {
+  const [searchTerm, setSearchTerm] = useState('');
+  const debouncedSearch = useDebounce(searchTerm, 500);
+
+  useEffect(() => {
+    if (debouncedSearch) {
+      searchBets(debouncedSearch);
+    }
+  }, [debouncedSearch]);
+
+  return <input onChange={(e) => setSearchTerm(e.target.value)} />;
+};
+```
+
+### Backend Optimizations
+
+```javascript
+// ✅ Good - Use Redis caching for frequent queries
+const getTimeSlotStatus = async (date) => {
+  const cacheKey = `time-slots:${date}`;
+  
+  // Try cache first
+  const cached = await redis.get(cacheKey);
+  if (cached) {
+    return JSON.parse(cached);
+  }
+
+  // Query database
+  const status = await TimeSlot.find({ date }).lean();
+
+  // Cache for 5 minutes
+  await redis.setex(cacheKey, 300, JSON.stringify(status));
+
+  return status;
+};
+
+// ✅ Good - Use database indexes
+// Already covered in Database Standards section
+
+// ✅ Good - Implement pagination
+const getUserBets = async (userId, page = 1, limit = 20) => {
+  const skip = (page - 1) * limit;
+  
+  const [bets, total] = await Promise.all([
+    Bet.find({ userId })
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limit)
+      .lean(),
+    Bet.countDocuments({ userId }),
+  ]);
+
+  return {
+    bets,
+    pagination: {
+      page,
+      limit,
+      total,
+      pages: Math.ceil(total / limit),
+    },
+  };
+};
+
+// ✅ Good - Use compression
+const compression = require('compression');
+app.use(compression());
+```
+
+---
+
+## Accessibility Standards
+
+```jsx
+// ✅ Good - Semantic HTML and ARIA labels
+<form onSubmit={handleSubmit} aria-label="Betting form">
+  <label htmlFor="bet-amount">
+    Bet Amount (₹)
+    <input
+      id="bet-amount"
+      type="number"
+      value={amount}
+      onChange={(e) => setAmount(e.target.value)}
+      aria-required="true"
+      aria-describedby="amount-help"
+    />
+  </label>
+  <span id="amount-help" className="help-text">
+    Minimum ₹10, Maximum ₹10,000
+  </span>
+
+  <button type="submit" aria-label="Place bet">
+    Place Bet
+  </button>
+</form>
+
+// ✅ Good - Keyboard navigation
+const TimeSlotSelector = ({ slots, selected, onSelect }) => {
+  const handleKeyDown = (e, slot) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      onSelect(slot);
+    }
+  };
+
+  return (
+    <div role="radiogroup" aria-label="Select time slot">
+      {slots.map((slot) => (
+        <div
+          key={slot}
+          role="radio"
+          tabIndex={0}
+          aria-checked={selected === slot}
+          onClick={() => onSelect(slot)}
+          onKeyDown={(e) => handleKeyDown(e, slot)}
+        >
+          {slot}
+        </div>
+      ))}
+    </div>
+  );
+};
+
+// ✅ Good - Color contrast and focus indicators
+// In tailwind.config.js or CSS
+.focus-visible:focus {
+  outline: 2px solid #3b82f6;
+  outline-offset: 2px;
+}
+```
+
+---
+
+## Monitoring & Logging
+
+```javascript
+// utils/logger.js
+const winston = require('winston');
+
+const logger = winston.createLogger({
+  level: process.env.LOG_LEVEL || 'info',
+  format: winston.format.combine(
+    winston.format.timestamp(),
+    winston.format.errors({ stack: true }),
+    winston.format.json()
+  ),
+  transports: [
+    new winston.transports.File({ filename: 'logs/error.log', level: 'error' }),
+    new winston.transports.File({ filename: 'logs/combined.log' }),
+  ],
+});
+
+if (process.env.NODE_ENV !== 'production') {
+  logger.add(new winston.transports.Console({
+    format: winston.format.simple(),
+  }));
+}
+
+module.exports = logger;
+
+// Usage
+const logger = require('./utils/logger');
+
+logger.info('User placed bet', {
+  userId: user.id,
+  betId: bet.id,
+  amount: bet.totalAmount,
+});
+
+logger.error('Failed to process results', {
+  timeSlot,
+  error: error.message,
+  stack: error.stack,
+});
+```
+
+---
+
+## Deployment Checklist
+
+### Pre-deployment
+
+- [ ] All tests passing
+- [ ] Environment variables configured
+- [ ] Database migrations applied
+- [ ] API documentation updated
+- [ ] Security audit completed
+- [ ] Performance testing done
+- [ ] Error tracking configured (e.g., Sentry)
+- [ ] Logging configured
+- [ ] Backup strategy in place
+
+### Production Configuration
+
+```javascript
+// Example production config
+module.exports = {
+  // Database
+  database: {
+    url: process.env.DATABASE_URL,
+    ssl: true,
+    poolSize: 20,
+  },
+
+  // Redis
+  redis: {
+    url: process.env.REDIS_URL,
+    tls: true,
+  },
+
+  // Security
+  cors: {
+    origin: process.env.FRONTEND_URL,
+    credentials: true,
+  },
+
+  // Rate limiting
+  rateLimit: {
+    enabled: true,
+    max: 100,
+    windowMs: 15 * 60 * 1000,
+  },
+
+  // Logging
+  logging: {
+    level: 'error',
+    errorTracking: process.env.SENTRY_DSN,
+  },
+};
+```
+
+---
+
+## Review Checklist
+
+Before submitting code for review:
+
+- [ ] Code follows all naming conventions
+- [ ] Comments added for complex logic
+- [ ] No console.logs or debugging code
+- [ ] Error handling implemented
+- [ ] Input validation in place
+- [ ] Tests written and passing
+- [ ] No hardcoded values (use constants/env vars)
+- [ ] Accessibility guidelines followed
+- [ ] Performance considered
+- [ ] Security best practices applied
+- [ ] Documentation updated
+
+---
+
+## Additional Resources
+
+- [React Best Practices](https://react.dev/learn)
+- [Node.js Best Practices](https://github.com/goldbergyoni/nodebestpractices)
+- [MongoDB Best Practices](https://www.mongodb.com/docs/manual/administration/production-notes/)
+- [Tailwind CSS Documentation](https://tailwindcss.com/docs)
+- [PWA Best Practices](https://web.dev/progressive-web-apps/)
+
+---
+
+**Last Updated**: January 30, 2026
+**Version**: 1.0.0
